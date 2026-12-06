@@ -6,7 +6,6 @@ use crate::client::AppleClient;
 use crate::credential::{CredentialBackend, CredentialStore};
 use crate::error::{ClientError, IpaToolError, StoreError};
 use crate::guid::generate_machine_identity;
-use crate::model::storefront::country_code_from_store_front;
 use crate::model::{Account, App, Platform};
 use crate::{Result, ipa, sap};
 
@@ -21,6 +20,7 @@ pub struct DownloadArgs {
 pub struct IpaTool {
     client: AppleClient,
     credentials: Arc<CredentialStore>,
+    #[cfg(not(feature = "test-machine-identity"))]
     state_dir: PathBuf,
 }
 
@@ -36,16 +36,28 @@ impl IpaTool {
             .join(".ipatool");
         create_private_state_dir(&state_dir)?;
 
-        let mut client = AppleClient::new(
-            identity,
-            Some(&state_dir.join("cookies")),
-            state_dir.join("cache"),
-        )?;
+        let cookie_path = state_dir.join("cookies");
+        let cookies = if cfg!(feature = "test-machine-identity") {
+            None
+        } else {
+            Some(cookie_path.as_path())
+        };
+        let mut client = AppleClient::new(identity, cookies, state_dir.join("cache"))?;
+        #[cfg(not(feature = "test-machine-identity"))]
         let credentials = Arc::new(CredentialStore::new(state_dir.clone(), passphrase));
+        #[cfg(feature = "test-machine-identity")]
+        let credentials = {
+            drop(passphrase);
+            tracing::info!(
+                "test-machine-identity enabled: random device identity and in-memory authentication state"
+            );
+            Arc::new(CredentialStore::new_test_session())
+        };
         client.credentials = Some(Arc::clone(&credentials));
         Ok(Self {
             client,
             credentials,
+            #[cfg(not(feature = "test-machine-identity"))]
             state_dir,
         })
     }
@@ -69,6 +81,7 @@ impl IpaTool {
         auth_code_cb: Option<Box<dyn Fn() -> Result<String> + Send + Sync>>,
         auth_code: Option<String>,
     ) -> Result<()> {
+        let _auth = self.client.auth_state.lock().await;
         let bag = api::bag::fetch_bag(&self.client).await?;
         let signer: std::sync::Arc<dyn sap::ActionSigner> = std::sync::Arc::new(
             sap::new_default_signer(&self.client, &bag.sap, self.client.hardware_id()).await?,
@@ -104,6 +117,7 @@ impl IpaTool {
 
         account.password = Some(password.to_string());
         self.credentials.store_account(&account)?;
+        #[cfg(not(feature = "test-machine-identity"))]
         self.client.save_cookies(&self.state_dir.join("cookies"))?;
         Ok(())
     }
@@ -131,8 +145,8 @@ impl IpaTool {
         limit: u32,
         platform: Platform,
     ) -> Result<Vec<App>> {
-        let country = self.country()?;
-        Ok(api::search::search(&self.client, term, country, platform, limit).await?)
+        let country = self.country().await?;
+        Ok(api::search::search(&self.client, term, &country, platform, limit).await?)
     }
 
     pub async fn purchase(&self, bundle_id: &str) -> Result<()> {
@@ -167,8 +181,8 @@ impl IpaTool {
         F: FnMut(u64, Option<u64>) + Send,
     {
         let account = self.require_account()?;
-        let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
-        let app = api::lookup::lookup(&self.client, &args.bundle_id, country, platform)
+        let country = self.client.storefront_country(&account.store_front).await?;
+        let app = api::lookup::lookup(&self.client, &args.bundle_id, &country, platform)
             .await?
             .ok_or_else(|| IpaToolError::AppNotFound(args.bundle_id.clone()))?;
         self.download_resolved_app(args, app, account, platform, progress)
@@ -242,6 +256,7 @@ impl IpaTool {
         }
         if matches!(&item, Err(error) if error.is_license_not_found()) && args.acquire_license {
             api::purchase::purchase(&self.client, app.id, &account).await?;
+            account = self.require_account()?;
             item = api::download::get_download_info_for_app(
                 &self.client,
                 &app,
@@ -301,17 +316,16 @@ impl IpaTool {
             .ok_or(IpaToolError::NoSavedAccount)
     }
 
-    fn country(&self) -> Result<&'static str> {
-        let account = self.credentials.load_account()?;
-        Ok(account
-            .as_ref()
-            .and_then(|account| country_code_from_store_front(&account.store_front))
-            .unwrap_or("US"))
+    async fn country(&self) -> Result<String> {
+        match self.credentials.load_account()? {
+            Some(account) => Ok(self.client.storefront_country(&account.store_front).await?),
+            None => Ok("US".into()),
+        }
     }
 
     async fn lookup(&self, bundle_id: &str, account: &Account) -> Result<App> {
-        let country = country_code_from_store_front(&account.store_front).unwrap_or("US");
-        api::lookup::lookup(&self.client, bundle_id, country, Platform::IPhone)
+        let country = self.client.storefront_country(&account.store_front).await?;
+        api::lookup::lookup(&self.client, bundle_id, &country, Platform::IPhone)
             .await?
             .ok_or_else(|| IpaToolError::AppNotFound(bundle_id.to_string()))
     }
@@ -330,6 +344,7 @@ impl IpaTool {
     }
 
     async fn reauthenticate(&self, account: &Account) -> Result<Account> {
+        let _auth = self.client.auth_state.lock().await;
         let refreshed = api::reauth::reauthenticate(&self.client, account).await?;
         self.credentials.store_account(&refreshed)?;
         Ok(refreshed)

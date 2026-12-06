@@ -3,6 +3,8 @@ use super::apfs::File;
 use std::io;
 
 mod export;
+mod kernel;
+pub use kernel::export_kernel;
 
 fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

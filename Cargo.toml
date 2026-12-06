@@ -63,6 +63,8 @@ httpdate = "1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -78,6 +80,8 @@ keyring = { version = "3", default-features = false, features = ["apple-native"]
 
 [features]
 default = ["cli"]
+# Fresh software identity and in-memory auth state for manual 2FA testing.
+test-machine-identity = []
 cli = ["dep:clap", "dep:tracing-subscriber", "dep:rpassword"]
 
 [[bin]]

@@ -27,50 +27,59 @@ pub struct BagConfig {
 }
 
 pub async fn fetch_bag(client: &AppleClient) -> Result<BagConfig, ClientError> {
-    let request = client
-        .http()
-        .get(BAG_URL)
-        .query(&[("guid", client.guid())])
-        .header("Accept", "application/xml")
-        .timeout(BAG_REQUEST_TIMEOUT)
-        .build()?;
-    let resp = client
-        .store_send(
-            "bag",
-            request,
-            None,
-            None,
-            crate::store::RequestOptions::PLIST,
-        )
-        .await?;
-    let resp = resp.error_for_status()?;
-    let body = resp.bytes().await?;
-
-    parse_bag_response(&body)
+    parse_bag(&fetch_url_bag(client).await?)
 }
 
+/// Endpoint discovery is independent of authentication-specific SAP fields.
+/// Like Go's bag-direct transport, it must work before opening a Store guest.
+pub(crate) async fn fetch_url_bag(
+    client: &AppleClient,
+) -> Result<HashMap<String, plist::Value>, ClientError> {
+    let response = client
+        .auth_http
+        .get(BAG_URL)
+        .query(&[("ix", "6"), ("guid", client.guid())])
+        .header("Accept", "application/xml")
+        .timeout(BAG_REQUEST_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    let bytes = super::storefront::bounded_body(response).await?;
+    let bag = decode_url_bag(&bytes)?;
+    *client
+        .store_bag
+        .lock()
+        .map_err(|_| ClientError::Sap("Store bag lock poisoned".into()))? =
+        Some(bag.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+    Ok(bag)
+}
+
+#[cfg(test)]
 fn parse_bag_response(body: &[u8]) -> Result<BagConfig, ClientError> {
+    parse_bag(&decode_url_bag(body)?)
+}
+
+fn decode_url_bag(body: &[u8]) -> Result<HashMap<String, plist::Value>, ClientError> {
     let outer: HashMap<String, plist::Value> =
         crate::client::plist_xml::parse_plist_response(body)?;
-
     if let Some(inner) = outer.get("urlBag").and_then(plist::Value::as_dictionary) {
-        return parse_bag(
-            &inner
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
-        );
+        let mut inner: HashMap<_, _> = inner.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for key in ["getTermsByCountryAndTypeSrv", "terms-check"] {
+            if !inner
+                .get(key)
+                .and_then(plist::Value::as_string)
+                .is_some_and(|v| !v.is_empty())
+                && let Some(value) = outer.get(key)
+            {
+                inner.insert(key.into(), value.clone());
+            }
+        }
+        return Ok(inner);
     }
-
-    let bag_data = outer
-        .get("bag")
-        .and_then(plist::Value::as_data)
-        .ok_or_else(|| ClientError::UnexpectedResponse("bag: missing 'bag' data".into()))?;
-
-    let inner: HashMap<String, plist::Value> =
-        plist::from_bytes(bag_data).map_err(ClientError::PlistDe)?;
-
-    parse_bag(&inner)
+    if let Some(data) = outer.get("bag").and_then(plist::Value::as_data) {
+        return plist::from_bytes(data).map_err(ClientError::PlistDe);
+    }
+    Ok(outer)
 }
 
 fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientError> {
@@ -78,7 +87,9 @@ fn parse_bag(inner: &HashMap<String, plist::Value>) -> Result<BagConfig, ClientE
     validate_auth_endpoint(&auth_endpoint)?;
     // The bare path can return a 301 without Location. Normalize only the
     // validated initial bag endpoint, preserving its host and query.
-    auth_endpoint.set_path(&format!("{AUTH_PATH}/"));
+    if auth_endpoint.host_str() != Some("auth.itunes.apple.com") {
+        auth_endpoint.set_path(&format!("{AUTH_PATH}/"));
+    }
 
     // Apple publishes the version as a string.
     let version_str = inner
@@ -160,6 +171,22 @@ pub fn validate_auth_endpoint(url: &Url) -> Result<(), ClientError> {
     }
 
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host == "auth.itunes.apple.com" {
+        return if [
+            "/auth/v1/native",
+            "/auth/v1/native/",
+            "/auth/v1/native/fast",
+            "/auth/v1/native/fast/",
+        ]
+        .contains(&url.path())
+        {
+            Ok(())
+        } else {
+            Err(ClientError::UnexpectedResponse(
+                "unsupported native authentication endpoint".into(),
+            ))
+        };
+    }
     if host != AUTH_HOST && !host.ends_with(AUTH_POD_SUFFIX) {
         return Err(ClientError::UnexpectedResponse(format!(
             "unsupported authentication endpoint {url}: unexpected host"
@@ -304,10 +331,10 @@ mod tests {
     /// `sign-sap-request` too, so it needs a signature just the same and is no
     /// longer a fallback worth having.
     #[test]
-    fn rejects_native_fast_endpoint() {
+    fn accepts_native_fast_endpoint() {
         assert!(
             validate_auth_endpoint(&url("https://auth.itunes.apple.com/auth/v1/native/fast/"))
-                .is_err()
+                .is_ok()
         );
     }
 

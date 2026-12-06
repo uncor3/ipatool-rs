@@ -38,6 +38,16 @@ impl Machine {
         bundle: &crate::sap::assets::macos27::Bundle,
         include_commerce: bool,
     ) -> Result<Self, ClientError> {
+        Self::open_macos27_extended(client, bundle, include_commerce, &[], false, false).await
+    }
+    pub(super) async fn open_macos27_extended(
+        client: &AppleClient,
+        bundle: &crate::sap::assets::macos27::Bundle,
+        include_commerce: bool,
+        extras: &[(&str, &[u8], u64, u64)],
+        modern: bool,
+        pause: bool,
+    ) -> Result<Self, ClientError> {
         let mut core = Image::open_arm64("CoreFP", &bundle.core_fp)?;
         let mut ams = Image::open_arm64("AppleMediaServices", &bundle.apple_media_services)?;
         let mut commerce = if include_commerce {
@@ -92,6 +102,10 @@ impl Machine {
             shims::Shim::ReturnZero,
             &guest,
         )?;
+        if modern {
+            shims::modern::register(&mut services, &guest)?;
+            services.modern.pause_run_loop = pause;
+        }
         let mut resolve = |name: &str| match exports.get(name) {
             Some(address) => Ok(*address),
             None => services.resolve(name, &guest),
@@ -122,7 +136,16 @@ impl Machine {
             image.relocate(kbsync::STORE_AGENT_BASE, &mut resolve)?;
             image.load(&guest)?;
         }
+        for &(name, bytes, base, kernel_base) in extras {
+            let mut image = Image::open_arm64(name, bytes)?;
+            image.relocate(base, &mut resolve)?;
+            if kernel_base != 0 {
+                image.relocate_kernel_cache_pointers(base, kernel_base, &mut resolve)?;
+            }
+            image.load(&guest)?;
+        }
         let services = Arc::new(Mutex::new(services));
+        let retained = services.clone();
         engine.add_code_hook(
             shims::SHIM_BASE,
             shims::SHIM_BASE + shims::SHIM_CODE_SIZE - 1,
@@ -140,6 +163,7 @@ impl Machine {
                 scratch_cursor: 0,
                 deadline: None,
                 architecture: Architecture::Arm64,
+                services: Some(retained),
             }),
         })
     }

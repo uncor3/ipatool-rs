@@ -108,6 +108,12 @@ impl StoreError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    // The opaque challenge must never enter Debug/error output.
+    #[error("Apple authentication requires machine provisioning ({action})")]
+    AuthenticationMachineAction {
+        action: String,
+        data: secrecy::SecretString,
+    },
     #[error("Store HTTP response headers timed out")]
     StoreHeaderTimeout,
     #[error("Store framework error {domain}/{code}")]
@@ -231,6 +237,9 @@ pub enum IpaToolError {
 impl From<ClientError> for IpaToolError {
     fn from(error: ClientError) -> Self {
         match error {
+            ClientError::AuthenticationMachineAction { action, .. } => Self::UnexpectedResponse(
+                format!("Apple authentication requires machine provisioning ({action})"),
+            ),
             ClientError::StoreHeaderTimeout => {
                 Self::UnexpectedResponse("Store HTTP response headers timed out".into())
             }

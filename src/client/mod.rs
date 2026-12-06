@@ -7,8 +7,8 @@ use crate::model::Account;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const USER_AGENT: &str =
-    "Configurator/2.17 (Macintosh; OS X 15.2; 24C5089c) AppleWebKit/0620.1.16.11.6";
+pub(crate) const USER_AGENT: &str =
+    "Configurator/2.21 (Macintosh; OS X 27.0.1; 26A434) AppleWebKit/0625.2.5.11.6";
 
 /// Auth endpoints 302-redirect POSTs to account-specific pod hosts
 /// (e.g. p14-buy.itunes.apple.com); auto-following would turn the POST into a
@@ -27,6 +27,8 @@ pub struct AppleClient {
     pub(crate) auth_http: reqwest::Client,
     pub(crate) credentials: Option<Arc<crate::credential::CredentialStore>>,
     pub(crate) kbsync: Mutex<Option<crate::api::kbsync::CacheEntry>>,
+    pub(crate) storefronts: tokio::sync::Mutex<crate::api::storefront::Storefronts>,
+    pub(crate) auth_state: tokio::sync::Mutex<()>,
     pub(crate) store_bag: Mutex<Option<plist::Dictionary>>,
     pub(crate) store_image: tokio::sync::OnceCell<Arc<Vec<u8>>>,
     cookie_store: cookie_jar::GoCookieJar,
@@ -80,6 +82,8 @@ impl AppleClient {
             credentials: None,
             kbsync: Mutex::new(None),
             store_bag: Mutex::new(None),
+            storefronts: tokio::sync::Mutex::new(Default::default()),
+            auth_state: tokio::sync::Mutex::new(()),
             store_image: tokio::sync::OnceCell::new(),
             cookie_store,
             machine,

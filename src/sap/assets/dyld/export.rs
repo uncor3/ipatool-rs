@@ -27,7 +27,13 @@ struct Segment {
 
 impl Cache {
     pub fn export_image(&self, path: &str) -> io::Result<Vec<u8>> {
-        let address = self.image_address(path)?;
+        self.export_image_at(self.image_address(path)?, &[])
+    }
+    pub(super) fn export_image_at(
+        &self,
+        address: u64,
+        extra: &[(Vec<u8>, Vec<u8>)],
+    ) -> io::Result<Vec<u8>> {
         let mut header = vec![0; 32];
         self.read_address(address, &mut header)?;
         if u32le(&header) != 0xfeedfacf || u32le(&header[24..]) & 0x80000000 == 0 {
@@ -179,6 +185,16 @@ impl Cache {
         let strings = u32le(&sym[16..]) as u64;
         let string_size = u32le(&sym[20..]) as u64;
         let mut groups: [Vec<(Vec<u8>, Vec<u8>)>; 3] = Default::default();
+        for (encoded, symbol_name) in extra {
+            let group = if encoded[4] & 1 == 0 {
+                0
+            } else if encoded[4] & 0xe == 0 {
+                2
+            } else {
+                1
+            };
+            groups[group].push((encoded.clone(), symbol_name.clone()));
+        }
         for encoded in symbols.chunks_exact(16) {
             let string_index = u32le(encoded) as u64;
             let mut symbol_name = if string_index >= string_size {
@@ -247,11 +263,16 @@ impl Cache {
         if indirect_count > 4 << 20 {
             return Err(bad("Mach-O indirect symbol count exceeds limit"));
         }
-        link.extend_from_slice(&read(
-            link_file,
-            u32le(&dynamic[56..]) as u64,
-            indirect_count * 4,
-        )?);
+        let indirect = read(link_file, u32le(&dynamic[56..]) as u64, indirect_count * 4)?;
+        for entry in indirect.chunks_exact(4) {
+            let mut index = u32le(entry);
+            if index & 0x80000000 == 0 {
+                index = index
+                    .checked_add(extra.len() as u32)
+                    .ok_or_else(|| bad("indirect symbol overflow"))?;
+            }
+            link.extend_from_slice(&index.to_le_bytes());
+        }
         link.resize(align(link.len(), 8)?, 0);
         let string_offset = link_offset + link.len();
         names.resize(align(names.len(), 8)?, 0);

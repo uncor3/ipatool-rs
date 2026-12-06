@@ -40,6 +40,88 @@ fn without_pac(instruction: u32) -> u32 {
 }
 
 impl Image {
+    /// Resolve encoded kernel-collection references, including imported N_ABS symbols.
+    pub fn relocate_kernel_cache_pointers(
+        &mut self,
+        load_base: u64,
+        kernel_base: u64,
+        mut resolve: impl FnMut(&str) -> Result<u64, ClientError>,
+    ) -> Result<(), ClientError> {
+        let contains = |address: u64| {
+            self.segments
+                .iter()
+                .any(|s| address >= s.address && address - s.address < s.size)
+        };
+        let mut external = HashMap::new();
+        let mut cursor = 32;
+        for _ in 0..read_u32(&self.data, 16)? {
+            let kind = read_u32(&self.data, cursor)?;
+            let size = read_u32(&self.data, cursor + 4)? as usize;
+            if kind == 2 {
+                let offset = read_u32(&self.data, cursor + 8)? as usize;
+                let count = read_u32(&self.data, cursor + 12)? as usize;
+                let strings = read_u32(&self.data, cursor + 16)? as usize;
+                let length = read_u32(&self.data, cursor + 20)? as usize;
+                let names = self
+                    .data
+                    .get(strings..strings.checked_add(length).ok_or_else(invalid)?)
+                    .ok_or_else(invalid)?;
+                if count > 1 << 20 {
+                    return Err(invalid());
+                }
+                for i in 0..count {
+                    let item = offset.checked_add(i * 16).ok_or_else(invalid)?;
+                    let value = read_u64(&self.data, item + 8)?;
+                    if value != 0 && !contains(value) {
+                        let name = names
+                            .get(read_u32(&self.data, item)? as usize..)
+                            .ok_or_else(invalid)?;
+                        let end = name.iter().position(|b| *b == 0).ok_or_else(invalid)?;
+                        external.insert(
+                            value,
+                            std::str::from_utf8(&name[..end])
+                                .map_err(|_| invalid())?
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            cursor = cursor.checked_add(size).ok_or_else(invalid)?;
+        }
+        let mut updates = Vec::new();
+        for segment in &self.segments {
+            if ["__TEXT", "__TEXT_EXEC", "__LINKEDIT"].contains(&segment.name.as_str())
+                || segment.file_size < 8
+            {
+                continue;
+            }
+            let start = segment.file_offset + (4 - segment.address % 4) % 4;
+            for offset in (start..=segment.file_offset + segment.file_size - 8).step_by(4) {
+                let raw = read_u64(&self.data, offset as usize)?;
+                let target = raw & 0x3fff_ffff;
+                if (raw >> 30) & 3 != 0 || target == 0 {
+                    continue;
+                }
+                let Some(original) = kernel_base.checked_add(target) else {
+                    continue;
+                };
+                let value = if contains(original) {
+                    load_base
+                        .checked_add(original - self.base)
+                        .ok_or_else(invalid)?
+                } else if let Some(name) = external.get(&original) {
+                    resolve(name)?
+                } else {
+                    continue;
+                };
+                updates.push((offset, value));
+            }
+        }
+        for (offset, value) in updates {
+            self.put_pointer(offset, value)?;
+        }
+        Ok(())
+    }
     pub(super) fn load_sparse(
         &self,
         memory: &impl Memory,
@@ -82,7 +164,9 @@ impl Image {
                 continue;
             }
             memory.write(
-                load_base + seg.address - self.base,
+                load_base
+                    .checked_add(seg.address.checked_sub(self.base).ok_or_else(invalid)?)
+                    .ok_or_else(invalid)?,
                 &self.data[seg.file_offset as usize..(seg.file_offset + seg.file_size) as usize],
             )?;
         }

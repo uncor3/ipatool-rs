@@ -369,3 +369,88 @@ fn unicode_decimal_digits_exclude_other_numbers() {
         assert!(!super::bridge::decimal_digit(c));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires pinned assets and ARM64 Unicorn; no account or network requests"]
+async fn cached_xpc_get_type_matches_go_dictionary_identity() {
+    let bundle = crate::sap::assets::macos27::load_verified(
+        &crate::sap::assets::macos27::cache_directory().unwrap(),
+    )
+    .unwrap();
+    let mut runtime = Runtime::open(&AppleClient::for_tests(), &bundle.apple_media_services)
+        .await
+        .unwrap();
+    let dictionary = runtime
+        .new_object("HostXPCDictionary", Value::Dictionary(HashMap::new()))
+        .unwrap();
+    let connection = runtime
+        .new_object("HostXPCConnection", Value::String("fixture".into()))
+        .unwrap();
+    let ordinary_dictionary = runtime
+        .new_object("NSDictionary", Value::Dictionary(HashMap::new()))
+        .unwrap();
+    let expected = runtime
+        .state
+        .lock()
+        .unwrap()
+        .data
+        .metadata
+        .symbols
+        .get("__xpc_type_dictionary")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        call_symbol(&mut runtime, "xpc_get_type", &[dictionary]),
+        expected
+    );
+    for object in [0, connection, ordinary_dictionary, 0xdeadbeef] {
+        assert_eq!(call_symbol(&mut runtime, "xpc_get_type", &[object]), 0);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned assets and ARM64 Unicorn; no account or network requests"]
+async fn cached_data_initialization_and_base64_match_go() {
+    let bundle = crate::sap::assets::macos27::load_verified(
+        &crate::sap::assets::macos27::cache_directory().unwrap(),
+    )
+    .unwrap();
+    let mut runtime = Runtime::open(&AppleClient::for_tests(), &bundle.apple_media_services)
+        .await
+        .unwrap();
+    let bytes = vec![0, 1, 0xff, 0, 42];
+    let source = runtime
+        .new_object("NSData", Value::Bytes(bytes.clone()))
+        .unwrap();
+    let pointer = runtime.invoke(source, "bytes", &[]).unwrap();
+    for class in ["NSData", "NSMutableData"] {
+        for free_when_done in [0, 1] {
+            let receiver = runtime.new_object(class, Value::Null).unwrap();
+            let result = runtime
+                .invoke(
+                    receiver,
+                    "initWithBytesNoCopy:length:freeWhenDone:",
+                    &[pointer, bytes.len() as u64, free_when_done],
+                )
+                .unwrap();
+            assert_eq!(result, receiver);
+            assert!(value(&runtime, receiver) == Value::Bytes(bytes.clone()));
+            for options in [0, 1, 2] {
+                let encoded = runtime
+                    .invoke(receiver, "base64EncodedStringWithOptions:", &[options])
+                    .unwrap();
+                assert!(value(&runtime, encoded) == Value::String("AAH/ACo=".into()));
+            }
+        }
+    }
+    let receiver = runtime.new_object("NSData", Value::Null).unwrap();
+    assert!(
+        runtime
+            .invoke(
+                receiver,
+                "initWithBytesNoCopy:length:freeWhenDone:",
+                &[pointer, (1 << 20) + 1, 0]
+            )
+            .is_err()
+    );
+}

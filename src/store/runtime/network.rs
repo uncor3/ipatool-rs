@@ -704,6 +704,29 @@ impl State {
             self.set(guest, 0)?;
             return Ok(true);
         }
+        if self.kind_of(class, "NSData") && selector == "initWithBytesNoCopy:length:freeWhenDone:" {
+            let size = self.arg(guest, 3)?;
+            if size > 1 << 20 {
+                return Err(failure("unsupported Store data buffer initialization"));
+            }
+            // Like Go, copy into the virtual object. Guest memory stays owned by
+            // the emulator regardless of the freeWhenDone argument.
+            let bytes = guest.mem_read(self.arg(guest, 2)?, size as usize)?;
+            self.objects
+                .get_mut(&receiver)
+                .ok_or_else(|| failure("missing Store data receiver"))?
+                .value = Value::Bytes(bytes);
+            self.set(guest, receiver)?;
+            return Ok(true);
+        }
+        if self.kind_of(class, "NSData") && selector == "base64EncodedStringWithOptions:" {
+            use base64::Engine as _;
+            // Go uses padded standard base64 and ignores the formatting options.
+            let encoded = base64::engine::general_purpose::STANDARD.encode(self.bytes(receiver)?);
+            let result = self.new_object(guest, "NSString", Value::String(encoded))?;
+            self.set(guest, result)?;
+            return Ok(true);
+        }
         if self.kind_of(class, "NSString")
             && selector == "initWithBytesNoCopy:length:encoding:freeWhenDone:"
         {

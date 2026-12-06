@@ -1,7 +1,89 @@
 # Upstream port status
 
-Reference: `majd/ipatool` commit `d9c0247daea564d3ec7d04a9b015d0a29af66b04`.
+Behavior reference: [`majd/ipatool` commit `3b02b4c55576562f2a55284cda9db9a4411d3067`](https://github.com/majd/ipatool/commit/3b02b4c55576562f2a55284cda9db9a4411d3067)
+(2026-11-17), for the authentication, identity, storefront and purchase recovery
+port described below.
+
+The immutable Store metadata/pages/plugin remain imported from
+`d9c0247daea564d3ec7d04a9b015d0a29af66b04`. `store::UPSTREAM_REVISION` identifies
+those binary artifacts, rather than claiming that all behavior is frozen there.
+The Apple framework/restore profile remains macOS 27.0.1 (`26A434`).
 Earlier protocol changes were compared with `3411d57f451f` (2026-10-01).
+
+## Authentication and storefront update
+
+- Ported local native authentication (`001d889896fc`): native/fast bag endpoints,
+  machine actions before response-body parsing, saved Store AMD proofs, and bounded
+  direct SP or RP -> SP provisioning with fresh kbsync and optional FairPlay keybag import.
+  Direct SP handling intentionally extends the pinned Go revision: Apple's live
+  authentication response requests it for fresh test identities without a preceding RP.
+  A provisioned identity is reused; failed proof generation starts general machine
+  provisioning before Store provisioning. Existing caller-owned 2FA handling stays
+  in place, including the fresh-code retry error.
+- Implemented macOS 27 ADI, adid, fairplayd and FairPlayIOKit guests. XPC, Mach,
+  virtual ADI files, IOKit buffer descriptors and the IOAES operation execute locally;
+  guest file operations never access the host's ADI database. Runtime initialization,
+  kernel-export hashes, framework-to-XPC routing and synthetic native-auth responses
+  have been exercised with the real pinned Apple binaries.
+- Added bounded IM4P/LZFSE/kernel-collection extraction, resolved kernel symbols,
+  kernel pointer relocation and the shared Mach-O exporter. The exported FairPlayIOKit
+  matches Go's exact SHA-256. All seven assets are size/hash checked; both original
+  universal and upstream compact ARM64 cache files are accepted where appropriate.
+- Persisted anisette uses Go's `anisette-v4` key, PascalCase JSON, base64 byte fields,
+  and the existing native keychain/compact-JWE backend. It is separate from account
+  data and `kbsync-v1`. Authentication challenges and proof headers are redacted.
+  Machine provisioning uses verified TLS; the optional Apple Root CA download is
+  additionally checked against its exact DER SHA-256. UTC is used for the client
+  timestamp; the timezone header follows Go's local-location naming.
+- Stable MAC selection uses validated six-byte unicast addresses, physical-adapter
+  preference and address sorting. macOS prefers IOKit's permanent en0 address;
+  Windows prefers permanent Ethernet/Wi-Fi addresses. It does not modify adapters.
+- Updated Store request user agents (`72c47d538b72`) and restore-image user agent
+  (`f137223276dd`). The preferred entitlement download adds Store AMD headers only
+  for the allowlisted commerce URL, with serialized proof-state updates.
+- Dynamic storefront discovery (`0d99fc2d967b`, `3b02b4c55576`) validates scoped bag
+  identity, caches discovered countries and retains the advertised fallback list.
+  Unknown storefront IDs are not silently assigned to the US. Phone-number routing,
+  catalog lookup, search and terms requests use the discovered country.
+- Authentication dialogs and DSID/header-cookie fallbacks (`856323251ab1`) preserve
+  useful account-action messages without following untrusted action URLs. A saved
+  storefront is retained only for the same DSID when Apple omits its update header.
+- Country-mismatch purchase recovery (`5a6dfe058202`) validates Apple's specific
+  reset action, updates only the matching persisted account, retains the language
+  suffix and retries once. Terms recovery (`d69faf83c8cd`) uses validated advertised
+  account APIs, requires confirmed acceptance, and retries once. Purchase success
+  now requires Apple's explicit success document/status.
+
+Verification for this update:
+
+```shell
+cargo test --offline --locked --all-targets
+cargo clippy --offline --locked --all-targets
+# Public-asset/synthetic guest checks (ignored by default):
+cargo test --lib live_adi_initialization -- --ignored
+cargo test --lib cached_modern_adi_initializes -- --ignored
+cargo test --lib cached_store_amd_reaches_local_daemon -- --ignored
+cargo test --lib cached_native_auth_preserves_machine_actions -- --ignored
+```
+
+`live_adi_initialization` uses `/tmp/ipatool-adi-assets` and copies the verified base
+cache there before downloading the three additional public assets. The `cached_`
+ADI test uses that fixture directory; the Store-only tests use the normal verified
+framework cache. `cached_kernel_matches_upstream` is an optional developer check
+for a separately captured `/tmp/ipatool-kernel-archive` public fixture.
+
+A fresh real-account login, RP/SP exchange, 2FA challenge, terms acceptance and
+purchase have **not** been run by the automated checks. They deliberately do not
+read saved user accounts or change the machine's MAC. Windows/macOS execution still
+needs native verification; macOS identity bindings passed a standalone Rust
+cross-target metadata check, but a full cross-build on Linux lacks the Apple C SDK.
+
+This is the full native-authentication port plus the identified storefront/purchase
+fixes. The reference commit is not a claim of complete Go CLI feature or performance
+parity: parallel IPA transfer, the newer unpinned entitlement recovery strategy,
+additional version-metadata read-ahead and later emulator/asset-cache performance
+work remain separate. Existing Rust download fallback and validation remain covered
+by their regression tests.
 
 ## Implemented
 

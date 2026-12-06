@@ -2,7 +2,9 @@
 
 The portable Store profile and portions of the macOS asset/runtime port derive
 from https://github.com/majd/ipatool at revision
-`d9c0247daea564d3ec7d04a9b015d0a29af66b04`.
+`d9c0247daea564d3ec7d04a9b015d0a29af66b04` (immutable profile) and
+`3b02b4c55576562f2a55284cda9db9a4411d3067` (native authentication, machine
+identity, storefronts and purchase recovery).
 
 MIT License
 
@@ -63,3 +65,12 @@ INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
 CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
 ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
+
+## blacktop/go-macho
+
+The standalone Mach-O/kernel-collection export layout derives from
+https://github.com/blacktop/go-macho, version v1.1.282.
+
+Copyright (c) 2020-2026 blacktop
+
+Distributed under the MIT license reproduced above.

@@ -24,11 +24,178 @@ pub const CACHE_DIRECTORY: &str = "apple-assets-macos-27-26A434-arm64-v1";
 pub const VERSION: &str = "27.0.1";
 pub const BUILD: &str = "26A434";
 
+#[derive(Clone)]
 pub struct Bundle {
     pub apple_media_services: Vec<u8>,
     pub commerce: Vec<u8>,
     pub core_fp: Vec<u8>,
     pub core_fp_icxs: Vec<u8>,
+}
+
+pub struct AdiBundle {
+    pub base: Bundle,
+    pub adid: Vec<u8>,
+    pub fairplayd: Vec<u8>,
+    pub kext: Vec<u8>,
+}
+const ADI_FILES: &[(&str, usize, &str)] = &[
+    (
+        "adid",
+        9_797_952,
+        "1fec225b6917206e3d9b00fe636c04878f82bfd06a87a4b6941711de60efab5b",
+    ),
+    (
+        "fairplayd",
+        37_689_264,
+        "28b4c7b2a5a0409c5020da55fc3984713a8e2b0eec8557076c8717f7166d003e",
+    ),
+    (
+        "FairPlayIOKit",
+        2_132_320,
+        "47452960ec010d3a80b02cceec73a65f8a9758850fd0fb7b2fdac7a5d1b81025",
+    ),
+];
+const COMPACT_FILES: &[(&str, usize, &str)] = &[
+    (
+        "commerce",
+        2_735_088,
+        "c4b2088dd39aeb353f59cb57597902e8317aec66ae7da0414b03c5f932771343",
+    ),
+    (
+        "CoreFP",
+        30_764_976,
+        "afbc123e688a822d980d5816cc2b52f69fde669d1dca92cf85627e1cbee587f6",
+    ),
+    (
+        "adid",
+        3_047_808,
+        "43419a206c28bc93ecb8884256088d18306a0a462350f83adbced8e60a94e390",
+    ),
+    (
+        "fairplayd",
+        17_389_744,
+        "1e58d37e9602dd0ca5e24b14762063b6c310248b4d3a94272771d815e4ea1784",
+    ),
+];
+fn read_asset(directory: &Path, name: &str) -> Result<Vec<u8>, ClientError> {
+    let path = directory.join(name);
+    let size = std::fs::metadata(&path)
+        .map_err(|_| ClientError::Sap(format!("Apple asset {name} unavailable")))?
+        .len();
+    if !FILES
+        .iter()
+        .chain(ADI_FILES)
+        .chain(COMPACT_FILES)
+        .any(|(n, s, _)| *n == name && *s as u64 == size)
+    {
+        return Err(ClientError::Sap(format!(
+            "Apple asset {name} size mismatch"
+        )));
+    }
+    let data = std::fs::read(path)
+        .map_err(|_| ClientError::Sap(format!("Apple asset {name} unreadable")))?;
+    validate(name, &data)?;
+    Ok(data)
+}
+pub async fn load_adi() -> Result<AdiBundle, ClientError> {
+    load_adi_at(cache_directory()?).await
+}
+async fn load_adi_at(directory: PathBuf) -> Result<AdiBundle, ClientError> {
+    let base_directory = directory.clone();
+    let base = tokio::task::spawn_blocking(move || load_at(&base_directory))
+        .await
+        .map_err(|_| ClientError::Sap("base asset worker failed".into()))?
+        .map_err(ClientError::from)?;
+    tokio::task::spawn_blocking(move || -> Result<AdiBundle, AssetError> {
+        private_directory(&directory)?;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(".extract.lock"))?;
+        FileExt::lock_exclusive(&lock)?;
+        let read_all = || -> Result<Vec<Vec<u8>>, ClientError> {
+            ADI_FILES
+                .iter()
+                .map(|(n, _, _)| read_asset(&directory, n))
+                .collect()
+        };
+        let mut files = if let Ok(files) = read_all() {
+            files
+        } else {
+            let source = super::remote::RemoteFile::open_restore_image()?;
+            let (filesystem, _) = super::remote::restore_members(&source)?;
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(120))
+                .build()
+                .map_err(ClientError::from)?;
+            let image = super::aea::Reader::open(filesystem, 11_274_289_152, &client)?;
+            let volume = super::apfs::Volume::open(image, 14_189_330_432)?;
+            let mut files = Vec::new();
+            for ((name, size, _), path) in ADI_FILES[..2].iter().zip([
+                "/System/Library/PrivateFrameworks/CoreADI.framework/Versions/A/adid",
+                "/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/fairplayd",
+            ]) {
+                let file = volume.open_file(path)?;
+                if file.len() != *size as u64 {
+                    return Err(ClientError::Sap("ADI image size mismatch".into()).into());
+                }
+                let mut bytes = vec![0; *size];
+                file.read_exact_at(0, &mut bytes)?;
+                validate(name, &bytes)?;
+                files.push(bytes);
+            }
+            drop(volume);
+            let archive = super::remote::kernel_member(&source)?;
+            for ((name, _, _), data) in ADI_FILES[..2].iter().zip(&files) {
+                install_asset(&directory, name, data)?;
+            }
+            let kext = super::dyld::export_kernel(&archive)?;
+            validate("FairPlayIOKit", &kext)?;
+            files.push(kext);
+            for ((name, _, _), data) in ADI_FILES.iter().zip(&files) {
+                install_asset(&directory, name, data)?;
+            }
+            files
+        }
+        .into_iter();
+        Ok(AdiBundle {
+            base,
+            adid: files.next().unwrap(),
+            fairplayd: files.next().unwrap(),
+            kext: files.next().unwrap(),
+        })
+    })
+    .await
+    .map_err(|_| ClientError::Sap("ADI asset worker failed".into()))?
+    .map_err(Into::into)
+}
+fn install_asset(directory: &Path, name: &str, data: &[u8]) -> Result<(), AssetError> {
+    validate(name, data)?;
+    let mut random = [0; 8];
+    getrandom::fill(&mut random)
+        .map_err(|_| ClientError::Sap("asset entropy unavailable".into()))?;
+    let path = directory.join(format!(".{name}.{:016x}.tmp", u64::from_le_bytes(random)));
+    let result = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&path, directory.join(name))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 
 const FILES: &[(&str, usize, &str)] = &[
@@ -62,25 +229,8 @@ pub fn cache_directory() -> Result<PathBuf, ClientError> {
 
 pub fn load_verified(directory: &Path) -> Result<Bundle, ClientError> {
     let mut contents = Vec::new();
-    for &(name, size, digest) in FILES {
-        let path = directory.join(name);
-        let metadata = std::fs::metadata(&path).map_err(|_| {
-            ClientError::Sap(format!(
-                "macOS {VERSION} ({BUILD}) asset {name} is unavailable"
-            ))
-        })?;
-        if metadata.len() != size as u64 {
-            return Err(ClientError::Sap(format!(
-                "macOS 27 asset {name} has unexpected size"
-            )));
-        }
-        let bytes = std::fs::read(path)
-            .map_err(|_| ClientError::Sap(format!("cannot read macOS 27 asset {name}")))?;
-        if bytes.len() != size || hex_digest(&bytes) != digest {
-            return Err(ClientError::Sap(format!(
-                "macOS 27 asset {name} failed integrity verification"
-            )));
-        }
+    for &(name, _, _) in FILES {
+        let bytes = read_asset(directory, name)?;
         contents.push(bytes);
     }
     let mut contents = contents.into_iter();
@@ -139,15 +289,18 @@ fn private_directory(directory: &Path) -> Result<(), AssetError> {
 }
 
 fn validate(name: &str, data: &[u8]) -> Result<(), ClientError> {
-    let (_, size, digest) = FILES
+    let digest = hex_digest(data);
+    if !FILES
         .iter()
-        .find(|(n, _, _)| *n == name)
-        .ok_or_else(|| ClientError::Sap("unknown Apple asset".into()))?;
-    if data.len() != *size || hex_digest(data) != *digest {
+        .chain(ADI_FILES)
+        .chain(COMPACT_FILES)
+        .any(|(n, size, hash)| *n == name && *size == data.len() && *hash == digest)
+    {
         return Err(ClientError::Sap(format!(
-            "extracted macOS 27 asset {name} failed integrity verification"
+            "Apple asset {name} failed integrity verification"
         )));
     }
+
     Ok(())
 }
 
@@ -257,6 +410,20 @@ fn extract() -> Result<Bundle, AssetError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "fetches pinned public Apple assets; uses a temporary cache and synthetic UUID"]
+    async fn live_adi_initialization() {
+        let directory = PathBuf::from("/tmp/ipatool-adi-assets");
+        private_directory(&directory).unwrap();
+        for (name, _, _) in FILES {
+            let path = directory.join(name);
+            if !path.exists() {
+                std::fs::copy(cache_directory().unwrap().join(name), path).unwrap();
+            }
+        }
+        let bundle = load_adi_at(directory).await.unwrap();
+        assert_eq!(bundle.kext.len(), 2_132_320);
+    }
     #[test]
     fn invalid_assets_never_replace_cache_files() {
         let directory =

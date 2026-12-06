@@ -54,6 +54,7 @@ impl RemoteFile {
 
     fn open(url: &str) -> io::Result<Self> {
         let client = Client::builder()
+            .user_agent("Mozilla/5.0")
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(120))
             .build()
@@ -227,12 +228,44 @@ pub fn restore_members(source: &RemoteFile) -> io::Result<(Section, Section)> {
     Ok((filesystem, system_os))
 }
 
+pub fn kernel_member(source: &RemoteFile) -> io::Result<Vec<u8>> {
+    let names = [("kernelcache.release.mac13j", 33_043_908, 33_096_787, 8)];
+    let found = selected_zip_members(source.len(), &names, |offset, size| {
+        let mut bytes = vec![0; size];
+        if source.read_at(&mut bytes, offset)? != size {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        Ok(bytes)
+    })?;
+    let section = source.section(found[0].0, found[0].1)?;
+    let mut output = Vec::new();
+    flate2::read::DeflateDecoder::new(section)
+        .take(33_096_788)
+        .read_to_end(&mut output)?;
+    if output.len() != 33_096_787 {
+        return Err(invalid("incorrect kernel archive size"));
+    }
+    Ok(output)
+}
+
 // zip 2.x eagerly probes every local header while loading the directory. An
 // IPSW has thousands of unrelated entries; only probe our two selected members.
 fn zip_members(
     total: u64,
     mut read: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
 ) -> io::Result<[(u64, u64); 2]> {
+    let names = [
+        ("043-70867-640.dmg.aea", 11_274_289_152, 11_274_289_152, 0),
+        ("043-70701-651.dmg.aea", 2_415_919_104, 2_415_919_104, 0),
+    ];
+    let found = selected_zip_members(total, &names, &mut read)?;
+    Ok([found[0], found[1]])
+}
+fn selected_zip_members(
+    total: u64,
+    names: &[(&str, u64, u64, u64)],
+    mut read: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<Vec<(u64, u64)>> {
     fn word(data: &[u8], offset: usize, size: usize) -> io::Result<u64> {
         let value = data
             .get(offset..offset + size)
@@ -288,11 +321,7 @@ fn zip_members(
         return Err(invalid("invalid restore ZIP directory bounds"));
     }
     let directory = read(offset, size as usize)?;
-    let names = [
-        ("043-70867-640.dmg.aea", 11_274_289_152u64),
-        ("043-70701-651.dmg.aea", 2_415_919_104u64),
-    ];
-    let mut found = [None, None];
+    let mut found = vec![None; names.len()];
     let mut position = 0usize;
     for _ in 0..count {
         let header = directory
@@ -309,7 +338,7 @@ fn zip_members(
         let name = &directory[position + 46..position + 46 + name_size];
         if let Some(index) = names
             .iter()
-            .position(|(expected, _)| name == expected.as_bytes())
+            .position(|(expected, _, _, _)| name == expected.as_bytes())
         {
             if found[index].is_some() {
                 return Err(invalid("duplicate pinned ZIP member"));
@@ -337,10 +366,10 @@ fn zip_members(
                 extra = &extra[4 + length..];
             }
             if word(header, 8, 2)? & 1 != 0
-                || word(header, 10, 2)? != 0
+                || word(header, 10, 2)? != names[index].3
                 || word(header, 34, 2)? != 0
                 || compressed != names[index].1
-                || decoded != names[index].1
+                || decoded != names[index].2
             {
                 return Err(invalid("restore member does not match pinned image"));
             }
@@ -350,7 +379,7 @@ fn zip_members(
             let local_header = read(local, 30)?;
             if !local_header.starts_with(b"PK\x03\x04")
                 || word(&local_header, 6, 2)? & 1 != 0
-                || word(&local_header, 8, 2)? != 0
+                || word(&local_header, 8, 2)? != names[index].3
             {
                 return Err(invalid("invalid pinned ZIP local header"));
             }
@@ -368,11 +397,12 @@ fn zip_members(
         }
         position = end;
     }
-    Ok([
-        found[0].ok_or_else(|| invalid("restore filesystem member is absent"))?,
-        found[1].ok_or_else(|| invalid("restore SystemOS member is absent"))?,
-    ])
+    found
+        .into_iter()
+        .map(|v| v.ok_or_else(|| invalid("pinned restore member absent")))
+        .collect()
 }
+
 impl Read for Section {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
         let wanted = (data.len() as u64).min(self.size.saturating_sub(self.position)) as usize;

@@ -16,6 +16,26 @@ impl State {
         }
         let arg = |i| self.arg(guest, i);
         match name {
+            // Match Go's bridge: only virtual XPC dictionaries have this type.
+            "xpc_get_type" => {
+                let object = arg(0)?;
+                let dictionary_type = if self
+                    .objects
+                    .get(&object)
+                    .is_some_and(|object| object.class == "HostXPCDictionary")
+                {
+                    self.data
+                        .metadata
+                        .symbols
+                        .get("__xpc_type_dictionary")
+                        .copied()
+                        // Go's map lookup returns zero when the pinned profile omits this symbol.
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                self.set(guest, dictionary_type)
+            }
             "objc_retain"
             | "objc_retainAutoreleasedReturnValue"
             | "objc_claimAutoreleasedReturnValue"

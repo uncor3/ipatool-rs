@@ -207,7 +207,11 @@ fn reserved_for(size: u64) -> u64 {
     size.max(1).next_multiple_of(16)
 }
 
-fn allocate_aligned(shims: &mut Shims, size: u64, alignment: u64) -> Result<u64, ClientError> {
+pub(super) fn allocate_aligned(
+    shims: &mut Shims,
+    size: u64,
+    alignment: u64,
+) -> Result<u64, ClientError> {
     checked_size(size)?;
     let reserved = size.max(1).next_multiple_of(16);
     if let Some((index, address)) =
@@ -260,7 +264,7 @@ fn allocate_aligned(shims: &mut Shims, size: u64, alignment: u64) -> Result<u64,
     Ok(address)
 }
 
-fn allocate(shims: &mut Shims, size: u64) -> Result<u64, ClientError> {
+pub(crate) fn allocate(shims: &mut Shims, size: u64) -> Result<u64, ClientError> {
     if size > super::MAX_TRANSFER {
         return Err(ClientError::Sap(format!(
             "allocation size {size} exceeds limit"
@@ -304,7 +308,11 @@ fn allocate(shims: &mut Shims, size: u64) -> Result<u64, ClientError> {
     Ok(address)
 }
 
-fn release(shims: &mut Shims, guest: &Guest<'_>, address: u64) -> Result<(), ClientError> {
+pub(super) fn release(
+    shims: &mut Shims,
+    guest: &Guest<'_>,
+    address: u64,
+) -> Result<(), ClientError> {
     let allocation = shims
         .allocations
         .remove(&address)
@@ -482,6 +490,7 @@ mod tests {
 
     fn shims() -> Shims {
         Shims {
+            modern: Default::default(),
             callback_returns: Vec::new(),
             entries: Default::default(),
             symbols: Default::default(),

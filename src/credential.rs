@@ -19,12 +19,17 @@ const ACCOUNT_KEY: &str = "account";
 pub enum CredentialBackend {
     Native,
     EncryptedFile,
+    /// Test-only session storage; never touches the normal keychain or account files.
+    #[cfg(feature = "test-machine-identity")]
+    Memory,
 }
 
 pub struct CredentialStore {
     state_dir: PathBuf,
     backend: CredentialBackend,
     passphrase: RwLock<Option<SecretString>>,
+    #[cfg(feature = "test-machine-identity")]
+    session: RwLock<std::collections::HashMap<String, zeroize::Zeroizing<Vec<u8>>>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -68,6 +73,18 @@ impl CredentialStore {
             state_dir,
             backend: platform_backend(),
             passphrase: RwLock::new(passphrase.map(SecretString::from)),
+            #[cfg(feature = "test-machine-identity")]
+            session: RwLock::new(Default::default()),
+        }
+    }
+
+    #[cfg(feature = "test-machine-identity")]
+    pub(crate) fn new_test_session() -> Self {
+        Self {
+            state_dir: PathBuf::new(),
+            backend: CredentialBackend::Memory,
+            passphrase: RwLock::new(None),
+            session: RwLock::new(Default::default()),
         }
     }
 
@@ -98,63 +115,76 @@ impl CredentialStore {
     }
 
     pub fn store_account(&self, account: &Account) -> Result<(), IpaToolError> {
-        match self.backend {
-            CredentialBackend::Native => {
-                store_native_data(ACCOUNT_KEY, &serde_json::to_vec(account)?)
-            }
-            CredentialBackend::EncryptedFile => {
-                self.store_file_data(ACCOUNT_KEY, &serde_json::to_vec(account)?)
-            }
-        }
+        self.store_data(ACCOUNT_KEY, &serde_json::to_vec(account)?)
     }
-
     pub fn load_account(&self) -> Result<Option<Account>, IpaToolError> {
-        match self.backend {
-            CredentialBackend::Native => load_native_data(ACCOUNT_KEY)?
-                .map(|data| serde_json::from_slice(&data).map_err(Into::into))
-                .transpose(),
-            CredentialBackend::EncryptedFile => self
-                .load_file_data(ACCOUNT_KEY)?
-                .map(|data| serde_json::from_slice(&data).map_err(Into::into))
-                .transpose(),
-        }
+        self.load_data(ACCOUNT_KEY)?
+            .map(|data| serde_json::from_slice(&data).map_err(Into::into))
+            .transpose()
     }
-
     pub fn delete_account(&self) -> Result<(), IpaToolError> {
-        match self.backend {
-            CredentialBackend::Native => delete_native_data(ACCOUNT_KEY),
-            CredentialBackend::EncryptedFile => match std::fs::remove_file(self.account_path()) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(IpaToolError::Io(error)),
-            },
-        }
+        self.delete_data(ACCOUNT_KEY)
     }
-
+    pub(crate) fn load_anisette(&self) -> Result<Option<Vec<u8>>, IpaToolError> {
+        self.load_data("anisette-v4")
+    }
+    pub(crate) fn store_anisette(&self, data: &[u8]) -> Result<(), IpaToolError> {
+        self.store_data("anisette-v4", data)
+    }
     /// Separate Go-compatible keyring item; never included in account output.
     pub(crate) fn load_kbsync(&self) -> Result<Option<Vec<u8>>, IpaToolError> {
-        match self.backend {
-            CredentialBackend::Native => load_native_data("kbsync-v1"),
-            CredentialBackend::EncryptedFile => self.load_file_data("kbsync-v1"),
-        }
+        self.load_data("kbsync-v1")
     }
-
     pub(crate) fn store_kbsync(&self, data: &[u8]) -> Result<(), IpaToolError> {
+        self.store_data("kbsync-v1", data)
+    }
+    pub(crate) fn delete_kbsync(&self) -> Result<(), IpaToolError> {
+        self.delete_data("kbsync-v1")
+    }
+    fn load_data(&self, key: &str) -> Result<Option<Vec<u8>>, IpaToolError> {
         match self.backend {
-            CredentialBackend::Native => store_native_data("kbsync-v1", data),
-            CredentialBackend::EncryptedFile => self.store_file_data("kbsync-v1", data),
+            CredentialBackend::Native => load_native_data(key),
+            CredentialBackend::EncryptedFile => self.load_file_data(key),
+            #[cfg(feature = "test-machine-identity")]
+            CredentialBackend::Memory => Ok(self
+                .session
+                .read()
+                .map_err(|_| IpaToolError::AccountStore("test session lock poisoned".into()))?
+                .get(key)
+                .map(|data| data.to_vec())),
         }
     }
-
-    pub(crate) fn delete_kbsync(&self) -> Result<(), IpaToolError> {
+    fn store_data(&self, key: &str, data: &[u8]) -> Result<(), IpaToolError> {
         match self.backend {
-            CredentialBackend::Native => delete_native_data("kbsync-v1"),
+            CredentialBackend::Native => store_native_data(key, data),
+            CredentialBackend::EncryptedFile => self.store_file_data(key, data),
+            #[cfg(feature = "test-machine-identity")]
+            CredentialBackend::Memory => {
+                self.session
+                    .write()
+                    .map_err(|_| IpaToolError::AccountStore("test session lock poisoned".into()))?
+                    .insert(key.into(), zeroize::Zeroizing::new(data.to_vec()));
+                Ok(())
+            }
+        }
+    }
+    fn delete_data(&self, key: &str) -> Result<(), IpaToolError> {
+        match self.backend {
+            CredentialBackend::Native => delete_native_data(key),
             CredentialBackend::EncryptedFile => {
-                match std::fs::remove_file(self.state_dir.join("kbsync-v1")) {
+                match std::fs::remove_file(self.state_dir.join(key)) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error.into()),
                 }
+            }
+            #[cfg(feature = "test-machine-identity")]
+            CredentialBackend::Memory => {
+                self.session
+                    .write()
+                    .map_err(|_| IpaToolError::AccountStore("test session lock poisoned".into()))?
+                    .remove(key);
+                Ok(())
             }
         }
     }
@@ -463,6 +493,37 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-machine-identity")]
+    #[test]
+    fn test_session_retains_auth_within_an_instance_and_starts_fresh() {
+        let first = CredentialStore::new_test_session();
+        let second = CredentialStore::new_test_session();
+        assert_eq!(first.backend(), CredentialBackend::Memory);
+        assert!(!first.requires_passphrase());
+        assert!(first.load_account().unwrap().is_none());
+        assert!(first.load_anisette().unwrap().is_none());
+        assert!(first.load_kbsync().unwrap().is_none());
+        first.store_account(&account()).unwrap();
+        first.store_anisette(b"synthetic-provisioning").unwrap();
+        first.store_kbsync(b"synthetic-kbsync").unwrap();
+        assert_eq!(
+            first.load_account().unwrap().unwrap().email,
+            "person@example.com"
+        );
+        assert_eq!(
+            first.load_anisette().unwrap().unwrap(),
+            b"synthetic-provisioning"
+        );
+        assert_eq!(first.load_kbsync().unwrap().unwrap(), b"synthetic-kbsync");
+        assert!(second.load_account().unwrap().is_none());
+        assert!(second.load_anisette().unwrap().is_none());
+        assert!(second.load_kbsync().unwrap().is_none());
+        first.delete_kbsync().unwrap();
+        first.delete_account().unwrap();
+        assert!(first.load_account().unwrap().is_none());
+        assert!(first.load_kbsync().unwrap().is_none());
+        assert!(first.load_anisette().unwrap().is_some());
+    }
     #[test]
     fn go_account_and_item_field_names_are_preserved() {
         let account_json = serde_json::to_value(account()).unwrap();
@@ -484,6 +545,8 @@ mod tests {
         let store = CredentialStore {
             state_dir: state_dir.clone(),
             backend: CredentialBackend::EncryptedFile,
+            #[cfg(feature = "test-machine-identity")]
+            session: RwLock::new(Default::default()),
             passphrase: RwLock::new(Some(SecretString::from("correct horse"))),
         };
         store.store_account(&account()).unwrap();
@@ -493,6 +556,12 @@ mod tests {
             store.load_account().unwrap().unwrap().email,
             "person@example.com"
         );
+        let anisette=br#"{"Identifier":"AAECAwQFBgcICQoLDA0ODw==","Provisioning":"c3ludGhldGlj","RoutingInfo":17106176}"#;
+        store.store_anisette(anisette).unwrap();
+        assert_eq!(store.load_anisette().unwrap().unwrap(), anisette);
+        let encrypted = std::fs::read_to_string(state_dir.join("anisette-v4")).unwrap();
+        assert_eq!(encrypted.split('.').count(), 5);
+        assert!(!encrypted.contains("c3ludGhldGlj"));
         let cache = br#"{"dsid":1234,"guid":"AABBCCDDEEFF","data":"YmxvYg=="}"#;
         store.store_kbsync(cache).unwrap();
         assert_eq!(store.load_kbsync().unwrap().unwrap(), cache);

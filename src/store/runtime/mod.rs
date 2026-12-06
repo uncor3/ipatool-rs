@@ -1,5 +1,6 @@
 //! Isolated ARM64 guest and Objective-C object bridge for the pinned Store image.
 mod accounts;
+mod anisette;
 mod bridge;
 #[cfg(test)]
 mod bridge_tests;
@@ -18,6 +19,7 @@ mod swift;
 mod symbols;
 mod system;
 mod tasks;
+mod terms;
 pub use client::{Request, Response, Transport};
 
 use super::profile::{self, Data};
@@ -97,6 +99,8 @@ struct State {
     stream_response: bool,
     auth_request: bool,
     no_redirects: bool,
+    terms_adapter_installed: bool,
+    xpc_handler: Option<anisette::XpcHandler>,
     preferences: HashMap<(String, String), u64>,
     associations: HashMap<(u64, u64), u64>,
     notification_center: u64,
@@ -159,6 +163,12 @@ impl Runtime {
         let mut pages: Vec<u64> = data.metadata.pages.iter().map(|p| p.address).collect();
         pages.extend(data.metadata.calls.iter().map(|c| c.address & !4095));
         pages.push(0x1a2d0fb94 & !4095);
+        // Framework anisette adapter imports absent from the older immutable profile.
+        pages.extend(
+            anisette::ADAPTERS
+                .iter()
+                .map(|(address, _)| address & !4095),
+        );
         pages.retain(|page| !mapper.pages.borrow().contains(page));
         for (address, size) in group_pages(pages)? {
             cancellation.check()?;
@@ -348,6 +358,8 @@ impl State {
             stream_response: false,
             auth_request: false,
             no_redirects: false,
+            terms_adapter_installed: false,
+            xpc_handler: None,
             preferences: HashMap::new(),
             associations: HashMap::new(),
             notification_center: 0,

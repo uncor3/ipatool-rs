@@ -28,6 +28,7 @@ pub struct Request {
 impl Runtime {
     /// Run on a blocking worker. The transport owns the actual HTTP connection.
     pub fn execute(&mut self, mut input: Request) -> Result<Response, ClientError> {
+        self.install_terms_adapter()?;
         if input.hardware_id.len() != 6 {
             return Err(failure("invalid Store hardware identity"));
         }
@@ -541,4 +542,3 @@ mod tests {
         }
     }
 }
-

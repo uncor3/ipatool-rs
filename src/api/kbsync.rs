@@ -202,7 +202,11 @@ async fn send(
     version: &str,
     blob: &str,
 ) -> Result<DownloadItem, ClientError> {
-    let request = build_request(client, endpoint, app_id, account, version, blob)?;
+    let mut request = build_request(client, endpoint, app_id, account, version, blob)?;
+    if client.credentials.is_some() {
+        let proof = super::native_auth::commerce_proof(client, request.url()).await?;
+        request.headers_mut().extend(proof);
+    }
     let parameters = request_body(client.guid(), client.hardware_id(), app_id, version, blob)?;
     let response = client
         .store_send(
@@ -239,10 +243,7 @@ fn build_request(
             "Content-Type",
             "application/x-www-form-urlencoded; charset=utf-8",
         )
-        .header(
-            "User-Agent",
-            "Configurator/2.18 (Macintosh; OS X 15.3.2; 24D81) AppleWebKit/0620.2.4.11.6",
-        )
+        .header("User-Agent", crate::client::USER_AGENT)
         .header("iCloud-DSID", &account.directory_services_id)
         .header("X-Dsid", &account.directory_services_id)
         .header("X-Apple-Store-Front", &account.store_front)

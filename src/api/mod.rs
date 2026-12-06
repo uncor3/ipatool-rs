@@ -8,3 +8,8 @@ pub mod purchase;
 pub mod reauth;
 pub mod search;
 pub mod versions;
+
+pub(crate) mod storefront;
+pub(crate) mod terms;
+
+pub(crate) mod native_auth;

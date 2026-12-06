@@ -7,6 +7,7 @@
 
 pub mod kbsync;
 mod macos27;
+pub mod modern_adi;
 pub mod shims;
 
 use std::collections::HashMap;
@@ -71,6 +72,7 @@ struct Inner {
     entry: EntryPoints,
     scratch_cursor: u64,
     deadline: Option<Instant>,
+    services: Option<Arc<Mutex<Shims>>>,
 }
 
 pub struct Machine {
@@ -218,6 +220,7 @@ impl Machine {
 
         Ok(Self {
             inner: Mutex::new(Inner {
+                services: None,
                 architecture: unicorn::Architecture::X86_64,
                 engine,
                 entry,
@@ -283,6 +286,13 @@ impl Inner {
             None if self.architecture == unicorn::Architecture::Arm64 => Duration::from_secs(60),
             None => CALL_TIMEOUT,
         };
+        if let Some(services) = &self.services {
+            services
+                .lock()
+                .map_err(|_| ClientError::Sap("shim state poisoned".into()))?
+                .modern
+                .paused = false;
+        }
         self.engine.start(
             function,
             RETURN_ADDRESS,
@@ -301,7 +311,12 @@ impl Inner {
             reg::RIP
         })?;
 
-        if instruction != RETURN_ADDRESS {
+        let paused = self
+            .services
+            .as_ref()
+            .map(|s| s.lock().map(|s| s.modern.paused).unwrap_or(false))
+            .unwrap_or(false);
+        if instruction != RETURN_ADDRESS && !paused {
             return Err(ClientError::Sap(format!(
                 "guest stopped unexpectedly at {instruction:#x}"
             )));

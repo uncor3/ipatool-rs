@@ -26,7 +26,39 @@ pub async fn login(
     signer: Option<std::sync::Arc<dyn ActionSigner>>,
 ) -> Result<Account, ClientError> {
     super::bag::validate_auth_endpoint(auth_url)?;
+    normalize_auth_code(auth_code.unwrap_or_default())?;
+    if auth_url.host_str() == Some("auth.itunes.apple.com") {
+        return super::native_auth::login(client, email, password, auth_code, auth_url, signer)
+            .await;
+    }
+    login_with_headers(
+        client,
+        email,
+        password,
+        auth_code,
+        auth_url,
+        signer,
+        &HeaderMap::new(),
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn login_with_headers(
+    client: &AppleClient,
+    email: &str,
+    password: &str,
+    auth_code: Option<&str>,
+    auth_url: &Url,
+    signer: Option<std::sync::Arc<dyn ActionSigner>>,
+    proof: &HeaderMap,
+) -> Result<Account, ClientError> {
+    super::bag::validate_auth_endpoint(auth_url)?;
     let auth_code = normalize_auth_code(auth_code.unwrap_or_default())?;
+    let storefront = match phone_number_storefront(email) {
+        Some("143465") => Some(client.storefront_id("CN").await?),
+        Some("143467") => Some(client.storefront_id("IN").await?),
+        _ => None,
+    };
 
     let password_with_code = format!("{password}{auth_code}");
 
@@ -44,12 +76,16 @@ pub async fn login(
             client,
             &current_url,
             &body_bytes,
-            phone_number_storefront(email),
+            storefront.as_deref(),
             attempt,
             signer.clone(),
+            proof,
         )
         .await?;
         let status = response.status;
+        if let Some(error) = authentication_machine_action(&response.headers)? {
+            return Err(error);
+        }
 
         if status.is_redirection() {
             redirects += 1;
@@ -98,6 +134,9 @@ pub async fn login(
         let dict: HashMap<String, plist::Value> =
             crate::client::plist_xml::parse_plist_response(&resp_body)?;
 
+        if let Some(error) = authentication_dialog_error(&dict) {
+            return Err(ClientError::UnexpectedResponse(error));
+        }
         if let Some(err) = StoreError::from_plist_dict(&dict) {
             if err.is_retryable() && attempt == 1 {
                 attempt += 1;
@@ -112,11 +151,22 @@ pub async fn login(
             return Err(ClientError::Store(err));
         }
 
+        if status != StatusCode::OK {
+            return Err(ClientError::UnexpectedResponse(format!(
+                "unexpected authentication status {status}"
+            )));
+        }
+
         let password_token = dict
             .get("passwordToken")
             .and_then(|v| v.as_string())
             .ok_or_else(|| ClientError::UnexpectedResponse("missing passwordToken".into()))?
             .to_string();
+        if password_token.is_empty() {
+            return Err(ClientError::UnexpectedResponse(
+                "missing passwordToken".into(),
+            ));
+        }
 
         let ds_person_id = dict
             .get("dsPersonId")
@@ -128,6 +178,7 @@ pub async fn login(
                 _ => String::new(),
             })
             .filter(|s| !s.is_empty())
+            .or_else(|| authentication_response_dsid(&response.headers))
             .ok_or_else(|| ClientError::UnexpectedResponse("missing dsPersonId".into()))?;
 
         let name = dict
@@ -142,7 +193,40 @@ pub async fn login(
             })
             .unwrap_or_default();
 
-        let sf = store_front.unwrap_or_default();
+        // X-Apple-Request-Store-Front is a provisional echo, not a country update.
+        let saved = if store_front.as_ref().is_some_and(|sf| !sf.trim().is_empty()) {
+            None
+        } else {
+            client
+                .credentials
+                .as_ref()
+                .map(|store| store.load_account())
+                .transpose()
+                .map_err(|_| {
+                    ClientError::UnexpectedResponse(
+                        "failed to read saved account storefront".into(),
+                    )
+                })?
+                .flatten()
+        };
+        let sf = store_front
+            .filter(|sf| !sf.trim().is_empty())
+            .or_else(|| {
+                saved
+                    .filter(|account| {
+                        account.directory_services_id == ds_person_id
+                            && !account.store_front.is_empty()
+                    })
+                    .map(|account| account.store_front)
+            })
+            .or_else(|| {
+                response
+                    .headers
+                    .get("x-apple-request-store-front")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| ClientError::MissingHeader("storefront".into()))?;
 
         return Ok(Account {
             email: email.to_string(),
@@ -154,6 +238,36 @@ pub async fn login(
             password: None,
         });
     }
+}
+
+fn authentication_machine_action(headers: &HeaderMap) -> Result<Option<ClientError>, ClientError> {
+    let action = headers
+        .get("x-apple-amd-action")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    if action.is_empty() {
+        return Ok(None);
+    }
+    if action.len() > 32 || !action.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ClientError::UnexpectedResponse(
+            "invalid authentication machine action".into(),
+        ));
+    }
+    let data = headers
+        .get("x-apple-amd-data")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .trim();
+    if data.len() > 1 << 20 {
+        return Err(ClientError::UnexpectedResponse(
+            "authentication challenge exceeds limit".into(),
+        ));
+    }
+    Ok(Some(ClientError::AuthenticationMachineAction {
+        action: action.into(),
+        data: secrecy::SecretString::from(data),
+    }))
 }
 
 /// Match Go's pasted-code normalization without modifying the password.
@@ -209,6 +323,7 @@ struct AuthHttpResponse {
     body: Bytes,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_authentication_request(
     client: &AppleClient,
     url: &Url,
@@ -216,6 +331,7 @@ async fn send_authentication_request(
     storefront: Option<&str>,
     apple_attempt: u32,
     signer: Option<std::sync::Arc<dyn ActionSigner>>,
+    proof: &HeaderMap,
 ) -> Result<AuthHttpResponse, ClientError> {
     let mut outcomes = Vec::with_capacity(MAX_AUTH_REQUEST_ATTEMPTS as usize);
 
@@ -231,7 +347,8 @@ async fn send_authentication_request(
         let mut request = client
             .http()
             .post(url.as_str())
-            .header("Content-Type", "application/x-www-form-urlencoded")
+            .headers(proof.clone())
+            .header("Content-Type", "application/x-apple-plist")
             .timeout(AUTH_REQUEST_TIMEOUT);
         if let Some(storefront) = storefront {
             request = request.header("X-Apple-Store-Front", storefront);
@@ -248,7 +365,7 @@ async fn send_authentication_request(
                 request.body(body.to_vec()).build()?,
                 Some(parameters),
                 signer.clone(),
-                crate::store::RequestOptions::PLIST,
+                crate::store::RequestOptions::NO_REDIRECTS,
             )
             .await
         {
@@ -464,9 +581,156 @@ fn build_auth_plist(email: &str, password: &str, guid: &str, attempt: u32) -> pl
     dict
 }
 
+fn authentication_response_dsid(headers: &HeaderMap) -> Option<String> {
+    if let Some(id) = headers
+        .get("x-dsid")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    for cookie in headers.get_all("set-cookie") {
+        let Ok(cookie) = cookie.to_str() else {
+            continue;
+        };
+        for segment in cookie.split([',', ' ']) {
+            if let Some(id) = segment
+                .strip_prefix("mz_at0-")
+                .or_else(|| segment.strip_prefix("mz_at_ssl-"))
+                .and_then(|v| v.split_once('='))
+                .map(|(id, _)| id)
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn authentication_dialog_error(dict: &HashMap<String, plist::Value>) -> Option<String> {
+    let dialog = dict.get("dialog")?.as_dictionary()?;
+    let text = |key: &str| {
+        dialog
+            .get(key)
+            .and_then(plist::Value::as_string)
+            .unwrap_or("")
+            .trim()
+    };
+    let message = if text("message").is_empty() {
+        dict.get("customerMessage")
+            .and_then(plist::Value::as_string)
+            .unwrap_or("")
+            .trim()
+    } else {
+        text("message")
+    };
+    let explanation = text("explanation");
+    let action = dialog
+        .get("okButtonAction")
+        .and_then(plist::Value::as_dictionary);
+    let action_url = action.and_then(|a| {
+        if !a
+            .get("kind")?
+            .as_string()?
+            .trim()
+            .eq_ignore_ascii_case("OpenURL")
+        {
+            return None;
+        }
+        let url = Url::parse(a.get("url")?.as_string()?.trim()).ok()?;
+        let host = url.host_str()?.to_ascii_lowercase();
+        (url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.port().is_none_or(|port| port == 443)
+            && (host == "apple.com" || host.ends_with(".apple.com")))
+        .then_some(url)
+    });
+    if message.is_empty() && explanation.is_empty() && action_url.is_none() {
+        return None;
+    }
+    let mut detail = message.to_owned();
+    if !explanation.is_empty() && explanation != message {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(explanation);
+    }
+    if detail.is_empty() {
+        detail.push_str("Apple requires action before sign-in can continue");
+    }
+    if let Some(url) = action_url {
+        let label = if text("okButtonString").is_empty() {
+            "Continue"
+        } else {
+            text("okButtonString")
+        };
+        detail.push_str(&format!(" ({label}: {url})"));
+    }
+    Some(detail)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn machine_actions_precede_body_parsing_and_redact_challenges() {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Apple-AMD-Action", " SP ".parse().unwrap());
+        headers.insert(
+            "X-Apple-AMD-Data",
+            "synthetic-secret-challenge".parse().unwrap(),
+        );
+        let error = authentication_machine_action(&headers).unwrap().unwrap();
+        assert!(
+            matches!(&error,ClientError::AuthenticationMachineAction{action,..} if action=="SP")
+        );
+        assert!(!format!("{error:?} {error}").contains("synthetic-secret-challenge"));
+        headers.insert("X-Apple-AMD-Action", "futureAction".parse().unwrap());
+        assert!(authentication_machine_action(&headers).unwrap().is_some());
+        headers.remove("X-Apple-AMD-Action");
+        assert!(authentication_machine_action(&headers).unwrap().is_none());
+    }
+    #[test]
+    fn recovers_dsid_without_retaining_cookie_secrets() {
+        let mut headers = HeaderMap::new();
+        headers.append("set-cookie", "unrelated=fixture; Secure".parse().unwrap());
+        headers.append(
+            "set-cookie",
+            "mz_at_ssl-123456=fixture-secret; Secure".parse().unwrap(),
+        );
+        assert_eq!(
+            authentication_response_dsid(&headers).as_deref(),
+            Some("123456")
+        );
+        headers.insert("x-dsid", "654321".parse().unwrap());
+        assert_eq!(
+            authentication_response_dsid(&headers).as_deref(),
+            Some("654321")
+        );
+    }
+
+    #[test]
+    fn surfaces_apple_dialogs_without_following_untrusted_actions() {
+        let mut dialog = plist::Dictionary::new();
+        dialog.insert("message".into(), "Account action required".into());
+        dialog.insert("explanation".into(), "Review your account".into());
+        let mut action = plist::Dictionary::new();
+        action.insert("kind".into(), "OpenURL".into());
+        action.insert(
+            "url".into(),
+            "https://apple.com.evil.example/account".into(),
+        );
+        dialog.insert("okButtonAction".into(), action.into());
+        let dict = HashMap::from([("dialog".into(), dialog.into())]);
+        let error = authentication_dialog_error(&dict).unwrap();
+        assert_eq!(error, "Account action required: Review your account");
+        assert!(!error.contains("evil"));
+    }
 
     #[test]
     fn normalizes_pasted_codes_and_preserves_password() {
@@ -636,3 +900,5 @@ mod tests {
         assert!(authentication_retry_delay(Some(&headers), 1, now).is_err());
     }
 }
+
+// Never include credential-bearing bodies or full arbitrary headers in errors.

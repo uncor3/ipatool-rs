@@ -7,6 +7,7 @@
 //! `rax`, and lets the `ret` carry control back to the caller.
 
 pub mod memory;
+pub mod modern;
 pub mod platform;
 
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use crate::error::ClientError;
 use crate::sap::unicorn::{Architecture, Guest, arm64_reg, reg};
 
 /// Base of the region holding stubs and synthetic data symbols.
-pub const SHIM_BASE: u64 = 0x0000_2000_0000_0000;
+pub const SHIM_BASE: u64 = 0x0000_7ff8_8000_0000;
 /// Stubs live in the low half; the hook covers exactly this range.
 pub const SHIM_CODE_SIZE: u64 = 0x0008_0000;
 pub const SHIM_SIZE: u64 = 0x0010_0000;
@@ -37,6 +38,7 @@ pub const MAX_TRANSFER: u64 = 64 << 20;
 /// Which service a stub address stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Shim {
+    Modern(&'static str),
     Malloc,
     MallocGoodSize,
     MallocSize,
@@ -103,6 +105,7 @@ pub struct FreeBlock {
 }
 
 pub struct Shims {
+    pub modern: modern::Services,
     pub callback_returns: Vec<u64>,
     entries: HashMap<u64, Shim>,
     symbols: HashMap<String, u64>,
@@ -131,6 +134,7 @@ impl Shims {
         guest.mem_map(SHIM_BASE, SHIM_SIZE)?;
 
         let mut shims = Self {
+            modern: modern::Services::default(),
             callback_returns: Vec::new(),
             entries: HashMap::new(),
             symbols: HashMap::new(),
@@ -245,6 +249,9 @@ pub fn dispatch(shims: &mut Shims, guest: Guest<'_>, address: u64) -> Result<(),
         )));
     };
 
+    if let Shim::Modern(handler) = shim {
+        return modern::handle(shims, &guest, handler);
+    }
     memory::handle(shims, &guest, &shim)
         .or_else(|| platform::handle(shims, &guest, &shim))
         .unwrap_or_else(|| {
